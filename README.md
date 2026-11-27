@@ -27,9 +27,13 @@
   the skins you own for it, with how many chromas you have of each.
 - **Hover a skin** to see its splash art and the in-game model of each chroma.
   Chromas you don't own are marked with a lock.
-- Tick *"Mostrar también las que no tengo"* to also show the skins you don't own, in grey.
+- Tick *"Also show the ones I don't own"* to also show the skins you don't own, in grey.
 - The overlay opens by itself in champion select and **closes when you lock in** or leave.
 - You can drag it anywhere. It remembers its position.
+- **Speaks your client's language.** It switches to the language set in your League client:
+  English, Spanish, French, German, Italian, Portuguese, Polish, Romanian, Greek, Hungarian,
+  Czech, Russian, Turkish, Japanese, Korean, Chinese (Simplified and Traditional), Vietnamese,
+  Thai and Indonesian. Other languages fall back to English.
 
 ## How to use it
 
@@ -86,7 +90,7 @@ To build the distributable `.exe` and zip:
 .\build.bat
 ```
 
-The output is `dist\ShowMeMySkins-1.0.0-win64.zip`. When releasing a new version, update
+The output is `dist\ShowMeMySkins-1.1.0-win64.zip`. When releasing a new version, update
 `APP_VERSION` in `overlay.py`, `version_info.txt`, and the zip name in `build.bat`.
 
 ## License

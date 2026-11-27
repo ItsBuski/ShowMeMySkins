@@ -24,23 +24,26 @@ import requests
 import urllib3
 import websocket
 from PySide6.QtCore import (
-    Property, QBuffer, QByteArray, QEasingCurve, QIODevice, QObject, QPoint, QPointF,
+    Property, QBuffer, QByteArray, QEasingCurve, QIODevice, QLocale, QObject, QPoint, QPointF,
     QPropertyAnimation, QRect, QRectF, QSequentialAnimationGroup, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QCursor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+    QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
     QScrollArea, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
+import i18n
+from i18n import t
+
 urllib3.disable_warnings()  # el cliente usa un certificado autofirmado
 
 EVENT = "OnJsonApiEvent_lol-champ-select_v1_session"
 PHASE_EVENT = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"
 APP_NAME = "ShowMeMySkins"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 AUTHOR = "ItsBuski"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG = DATA_DIR / "config.json"
@@ -50,12 +53,6 @@ LEGAL_EN = (f"{APP_NAME} isn't endorsed by Riot Games and doesn't reflect the vi
             "of Riot Games or anyone officially involved in producing or managing Riot Games "
             "properties. Riot Games, and all associated properties are trademarks or registered "
             "trademarks of Riot Games, Inc.")
-LEGAL_ES = (f"{APP_NAME} no está respaldado por Riot Games y no refleja las opiniones de Riot Games "
-            "ni de nadie involucrado oficialmente en la producción o gestión de sus propiedades. "
-            "Riot Games y todas sus propiedades asociadas son marcas comerciales o marcas "
-            "registradas de Riot Games, Inc.")
-PRIVACY_ES = ("Privacidad: todo funciona en tu ordenador. Solo lee datos del cliente del juego "
-              "abierto en tu PC; no recoge, guarda ni envía ningún dato a ningún servidor.")
 DEFAULT_LOCKFILES = [Path(r"C:\Riot Games\League of Legends\lockfile")]
 
 
@@ -159,7 +156,8 @@ def current_champion(session: dict) -> int:
 
 # ----------------------------------------------------------------------------- worker
 class Bridge(QObject):
-    status = Signal(str)                 # texto para la bandeja
+    status = Signal(str)                 # clave de texto (i18n) para la bandeja
+    locale = Signal(str)                 # idioma del cliente, p. ej. "es_ES"
     waiting = Signal()                   # en selección, sin campeón clicado
     champion = Signal(int, str, list)    # generación, nombre, skins
     hidden = Signal()                    # fuera de la selección de campeón
@@ -180,20 +178,24 @@ class LcuWorker(threading.Thread):
         while True:
             creds = find_credentials()
             if not creds:
-                self.bridge.status.emit("Esperando al cliente de LoL…")
+                self.bridge.status.emit("st_waiting")
                 time.sleep(3)
                 continue
             lcu = Lcu(*creds)
             try:
                 self.summoner_id = lcu.get("/lol-summoner/v1/current-summoner")["summonerId"]
             except Exception:
-                self.bridge.status.emit("Cliente arrancando…")
+                self.bridge.status.emit("st_starting")
                 time.sleep(3)
                 continue
             self.lcu, self.cache, self.current = lcu, {}, None
             if self.loader is not None:
                 self.loader.lcu = lcu
-            self.bridge.status.emit("Conectado al cliente")
+            try:
+                self.bridge.locale.emit(lcu.get("/riotclient/region-locale").get("locale", ""))
+            except Exception:
+                pass
+            self.bridge.status.emit("st_connected")
             try:
                 self.on_session(lcu.get("/lol-champ-select/v1/session"))
             except Exception:
@@ -229,7 +231,7 @@ class LcuWorker(threading.Thread):
                 elif data[1] == PHASE_EVENT and payload.get("data") != "ChampSelect":
                     self.on_session(None)
         except Exception:
-            self.bridge.status.emit("Conexión con el cliente perdida, reintentando…")
+            self.bridge.status.emit("st_lost")
         finally:
             try:
                 ws.close()
@@ -541,9 +543,12 @@ class Tile(QWidget):
         draw_text(p, QRectF(0, TILE + 5, TILE, 34), Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop,
                   self.skin["name"], name_color, ui_font(12.5))
         if self.skin["chromas_total"]:
+            font = ui_font(11.5, QFont.Bold)
+            text = QFontMetrics(font).elidedText(
+                t("chromas", owned=self.skin["chromas_owned"], total=self.skin["chromas_total"]),
+                Qt.ElideRight, TILE)
             draw_text(p, QRectF(0, TILE + 39, TILE, 16), Qt.AlignLeft | Qt.AlignTop,
-                      f"{self.skin['chromas_owned']}/{self.skin['chromas_total']} cromas",
-                      TEAL, ui_font(11.5, QFont.Bold))
+                      text, TEAL, font)
 
 
 # --- panel grande de preview ---------------------------------------------------
@@ -709,10 +714,9 @@ class Preview(QWidget):
         draw_text(p, QRectF(rect.left() + 14, rect.bottom() - 62, rect.width() - 28, 30),
                   Qt.AlignLeft | Qt.AlignVCenter, skin["name"], QColor("#ffffff"),
                   ui_font(22, QFont.Bold))
-        status = "✔  La tienes" if skin["owned"] else "No la tienes"
-        info = status
+        info = t("owned_yes") if skin["owned"] else t("owned_no")
         if skin.get("chromas_total"):
-            info += f"   ·   {skin['chromas_owned']}/{skin['chromas_total']} cromas"
+            info += "   ·   " + t("chromas", owned=skin["chromas_owned"], total=skin["chromas_total"])
         draw_text(p, QRectF(rect.left() + 14, rect.bottom() - 32, rect.width() - 28, 22),
                   Qt.AlignLeft | Qt.AlignVCenter, info, GOLD if skin["owned"] else TEXT_DIM,
                   ui_font(14))
@@ -722,7 +726,7 @@ class Preview(QWidget):
             return
         y = rect.bottom() + 14
         draw_text(p, QRectF(pad, y, w, 20), Qt.AlignLeft | Qt.AlignVCenter,
-                  "MODELO INGAME", TEXT_DIM, ui_font(12, QFont.Bold))
+                  t("model"), TEXT_DIM, ui_font(12, QFont.Bold))
         y += 22
         cell, gap = self.MODEL_CELL, (w - self.MODEL_COLS * self.MODEL_CELL) / (self.MODEL_COLS - 1)
         for i, (path, owned, colors) in enumerate(models):
@@ -741,7 +745,7 @@ class Preview(QWidget):
                 draw_lock(p, QPointF(box.right() - 13, box.bottom() - 13))
             if i == 0:
                 label_rect = QRectF(cx, cy + cell + 2, cell, self.MODEL_TEXT)
-                draw_text(p, label_rect, Qt.AlignCenter, "Base", TEXT if owned else TEXT_DIM,
+                draw_text(p, label_rect, Qt.AlignCenter, t("base"), TEXT if owned else TEXT_DIM,
                           ui_font(11.5))
             else:
                 n = max(1, len(colors))
@@ -819,7 +823,7 @@ class Overlay(QWidget):
         head.addWidget(close)
         lay.addLayout(head)
 
-        self.show_all = QCheckBox("Mostrar también las que no tengo", cursor=Qt.PointingHandCursor)
+        self.show_all = QCheckBox(cursor=Qt.PointingHandCursor)
         self.show_all.setChecked(cfg.get("show_unowned", False))
         self.show_all.toggled.connect(self._toggle_all)
         lay.addWidget(self.show_all)
@@ -838,15 +842,16 @@ class Overlay(QWidget):
 
         foot = QHBoxLayout()
         foot.setContentsMargins(0, 2, 0, 0)
-        self.legal_link = QLabel('<a href="#" style="color:#7e7b74; text-decoration:none;">'
-                                 'Aviso legal · no respaldado por Riot Games</a>', objectName="legal")
+        self.legal_link = QLabel(objectName="legal", wordWrap=True)
         self.legal_link.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
         self.legal_link.setCursor(Qt.PointingHandCursor)
         credit = QLabel(f"Created by {AUTHOR}", objectName="credit")
-        foot.addWidget(self.legal_link)
-        foot.addStretch()
-        foot.addWidget(credit)
+        foot.addWidget(self.legal_link, 1)
+        foot.addSpacing(8)
+        foot.addWidget(credit, 0, Qt.AlignRight | Qt.AlignBottom)
         lay.addLayout(foot)
+        self._hint_key: str | None = None
+        self.retranslate()
 
         self.setFixedWidth(COLUMNS * TILE + (COLUMNS - 1) * GAP + 26 + 12)
         self.resize(self.width(), 500)
@@ -888,20 +893,36 @@ class Overlay(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-    def show_hint(self, text: str) -> None:
+    def retranslate(self) -> None:
+        """Vuelve a poner todos los textos en el idioma actual."""
+        self.show_all.setText(t("show_unowned"))
+        self.legal_link.setText(f'<a href="#" style="color:#7e7b74; text-decoration:none;">'
+                                f'{t("legal_link")}</a>')
+        if self.last:
+            self._render()
+        elif self._hint_key:
+            self.show_hint(self._hint_key, appear=False)
+        else:
+            self.title.setText(t("title"))
+        self.preview.update()
+
+    def show_hint(self, key: str, appear: bool = True) -> None:
         self.last = None
+        self._hint_key = key
         self._clear()
         self.grid_host.setMinimumHeight(0)
-        self.title.setText("Skins")
+        self.title.setText(t("title"))
         self.count.setText("")
-        self.grid.addWidget(QLabel(text, objectName="hint", wordWrap=True), 0, 0, 1, COLUMNS)
-        self.appear()
+        self.grid.addWidget(QLabel(t(key), objectName="hint", wordWrap=True), 0, 0, 1, COLUMNS)
+        if appear:
+            self.appear()
 
     def show_champion(self, gen: int, name: str, skins: list) -> None:
         if gen < self.generation:
             return
         self.generation = gen
         self.last = (name, skins)
+        self._hint_key = None
         self._render()
         self.appear()
 
@@ -913,11 +934,11 @@ class Overlay(QWidget):
         self.scroll.verticalScrollBar().setValue(0)
         owned = [s for s in skins if s["owned"]]
         self.title.setText(name)
-        self.count.setText(f"{len(owned)}/{len(skins)} skins")
+        self.count.setText(t("count", owned=len(owned), total=len(skins)))
         visible = sorted(skins, key=lambda s: not s["owned"]) if self.show_all.isChecked() else owned
         if not visible:
             self.grid_host.setMinimumHeight(0)
-            self.grid.addWidget(QLabel("No tienes skins de este campeón.", objectName="hint",
+            self.grid.addWidget(QLabel(t("no_skins"), objectName="hint",
                                        wordWrap=True), 0, 0, 1, COLUMNS)
             return
         for i, s in enumerate(visible):
@@ -1019,29 +1040,37 @@ class AboutWindow(QWidget):
         names = QVBoxLayout()
         names.setSpacing(0)
         names.addWidget(QLabel(APP_NAME, objectName="aboutTitle"))
-        names.addWidget(QLabel(f"Versión {APP_VERSION}  ·  Created by {AUTHOR}  ·  Gratuito",
-                               objectName="aboutSub"))
+        self.sub = QLabel(objectName="aboutSub")
+        names.addWidget(self.sub)
         head.addWidget(logo)
         head.addSpacing(8)
         head.addLayout(names)
         head.addStretch()
         lay.addLayout(head)
 
-        lay.addWidget(QLabel("Muestra en la selección de campeón las skins y cromas que tienes "
-                             "del campeón que selecciones.", objectName="aboutText", wordWrap=True))
-        for text, name in ((LEGAL_EN, "aboutText"), (LEGAL_ES, "aboutSmall"),
-                           (PRIVACY_ES, "aboutSmall")):
-            lbl = QLabel(text, objectName=name, wordWrap=True)
+        self.desc = QLabel(objectName="aboutText", wordWrap=True)
+        self.privacy = QLabel(objectName="aboutSmall", wordWrap=True)
+        legal = QLabel(LEGAL_EN, objectName="aboutText", wordWrap=True)  # texto oficial: no se traduce
+        for lbl in (self.desc, self.privacy, legal):
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lay.addWidget(lbl)
 
-        ok = QPushButton("Entendido", objectName="ok", cursor=Qt.PointingHandCursor)
-        ok.clicked.connect(self.close)
+        self.ok = QPushButton(objectName="ok", cursor=Qt.PointingHandCursor)
+        self.ok.clicked.connect(self.close)
         row = QHBoxLayout()
         row.addStretch()
-        row.addWidget(ok)
+        row.addWidget(self.ok)
         lay.addLayout(row)
         self.setFixedWidth(520)
+        self.retranslate()
+
+    def retranslate(self) -> None:
+        self.sub.setText(f"{t('version')} {APP_VERSION}  ·  Created by {AUTHOR}  ·  {t('free')}")
+        self.desc.setText(t("about_desc"))
+        self.privacy.setText(t("privacy"))
+        self.ok.setText(t("ok"))
+        if self.isVisible():
+            self.adjustSize()
 
     def open(self) -> None:
         self.adjustSize()
@@ -1162,6 +1191,10 @@ def main() -> None:
     icon = app_icon()
     app.setWindowIcon(icon)
     cfg = load_config()
+    # Idioma inicial: --lang xx_XX > último idioma visto en el cliente > idioma de Windows.
+    # En cuanto conecta con el cliente se usa el idioma que tenga puesto el jugador.
+    forced = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--lang=")), None)
+    i18n.set_locale(forced or cfg.get("locale") or QLocale.system().name())
     loader = ImageLoader()
     overlay = Overlay(cfg, loader)
     about = AboutWindow()
@@ -1170,12 +1203,36 @@ def main() -> None:
     tray = QSystemTrayIcon(icon)
     tray.setToolTip(f"{APP_NAME} — Created by {AUTHOR}")
     menu = QMenu()
-    act_show = QAction("Mostrar ventana")
+    act_show = QAction()
     act_show.triggered.connect(overlay.appear)
-    act_about = QAction("Acerca de / aviso legal")
+    act_about = QAction()
     act_about.triggered.connect(about.open)
-    act_quit = QAction("Salir")
+    act_quit = QAction()
     act_quit.triggered.connect(app.quit)
+    last_status = ["st_waiting"]
+
+    def retranslate_all() -> None:
+        act_show.setText(t("tray_show"))
+        act_about.setText(t("tray_about"))
+        act_quit.setText(t("tray_quit"))
+        tray.setToolTip(f"{APP_NAME}\n{t(last_status[0])}")
+        overlay.retranslate()
+        about.retranslate()
+
+    def on_status(key: str) -> None:
+        last_status[0] = key
+        tray.setToolTip(f"{APP_NAME}\n{t(key)}")
+
+    def on_locale(locale: str) -> None:
+        if forced or not locale:
+            return
+        if cfg.get("locale") != locale:
+            cfg["locale"] = locale
+            save_config(cfg)
+        if i18n.set_locale(locale):
+            retranslate_all()
+
+    retranslate_all()
     menu.addAction(act_show)
     menu.addAction(act_about)
     menu.addSeparator()
@@ -1192,9 +1249,9 @@ def main() -> None:
         overlay.show_champion(0, "Ahri (demo)", demo_skins())
     else:
         bridge = Bridge()
-        bridge.status.connect(lambda t: tray.setToolTip(f"{APP_NAME}\n{t}"))
-        bridge.waiting.connect(lambda: overlay.show_hint(
-            "Haz clic en un campeón (sin bloquearlo) para ver tus skins."))
+        bridge.status.connect(on_status)
+        bridge.locale.connect(on_locale)
+        bridge.waiting.connect(lambda: overlay.show_hint("hint"))
         bridge.champion.connect(overlay.show_champion)
         bridge.hidden.connect(overlay.disappear)
         LcuWorker(bridge, loader).start()
