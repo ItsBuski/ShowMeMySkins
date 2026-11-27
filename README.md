@@ -42,8 +42,15 @@
 2. Run `ShowMeMySkins.exe`, before or after opening the game client.
 3. Go into champion select and click a champion.
 
-The app lives in the system tray, next to the clock, with *Show*, *About* and *Exit* options.
-Windows 11 may hide new tray icons behind the `^` arrow; you can drag the icon onto the taskbar.
+The app lives in the system tray, next to the clock, with *Show*, *About*, *Start with Windows*
+and *Exit* options. Windows 11 may hide new tray icons behind the `^` arrow; you can drag the
+icon onto the taskbar.
+
+**Start with Windows (recommended):** on first launch you can tick *Start ShowMeMySkins with
+Windows*. It then waits quietly in the tray, using almost no resources, and pops up by itself
+in champion select, so you never have to open it manually. You can turn it off any time from
+the tray menu. It is a per-user setting and needs no admin rights. If you move the folder,
+open the app once so it updates the path.
 
 > Windows SmartScreen may warn you the first time because the app is new and not code-signed.
 > Click *More info → Run anyway*. The full source code is in this repository.
@@ -91,7 +98,7 @@ To build the distributable `.exe` and zip:
 .\build.bat
 ```
 
-The output is `dist\ShowMeMySkins-1.1.0-win64.zip`. When releasing a new version, update
+The output is `dist\ShowMeMySkins-1.2.0-win64.zip`. When releasing a new version, update
 `APP_VERSION` in `overlay.py`, `version_info.txt`, and the zip name in `build.bat`.
 
 ## License

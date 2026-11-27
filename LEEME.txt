@@ -1,4 +1,4 @@
-ShowMeMySkins 1.1.0 - Created by ItsBuski
+ShowMeMySkins 1.2.0 - Created by ItsBuski
 =========================================
 
 Muestra, en la selección de campeón, las skins y cromas que tienes del campeón
@@ -8,7 +8,11 @@ USO
 - Abre ShowMeMySkins.exe (antes o después del cliente del juego).
 - Aparece sola en la selección de campeón y se cierra al hacer lock in o al salir.
 - Pasa el ratón por una skin para ver el splash y el modelo ingame de sus cromas.
-- Icono en la bandeja del sistema (junto al reloj): Mostrar / Acerca de / Salir.
+- Icono en la bandeja del sistema (junto al reloj): Mostrar / Acerca de /
+  Iniciar con Windows / Salir.
+- Recomendado: marca "Iniciar con Windows" (te lo propone la primera vez). Así se queda
+  esperando en la bandeja y aparece sola en la selección de campeón, sin abrirla a mano.
+  Si mueves la carpeta, ábrela una vez para que actualice la ruta.
 - Se pone en el idioma que tengas configurado en el cliente del juego (20 idiomas;
   si el tuyo no está, en inglés).
 

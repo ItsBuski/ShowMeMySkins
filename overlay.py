@@ -30,6 +30,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
     QScrollArea, QSystemTrayIcon, QVBoxLayout, QWidget,
@@ -43,7 +44,7 @@ urllib3.disable_warnings()  # el cliente usa un certificado autofirmado
 EVENT = "OnJsonApiEvent_lol-champ-select_v1_session"
 PHASE_EVENT = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"
 APP_NAME = "ShowMeMySkins"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 AUTHOR = "ItsBuski"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG = DATA_DIR / "config.json"
@@ -57,6 +58,44 @@ DEFAULT_LOCKFILES = [Path(r"C:\Riot Games\League of Legends\lockfile")]
 
 
 # ----------------------------------------------------------------------------- config
+# ----------------------------------------------------------------------------- inicio con Windows
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def autostart_command() -> str:
+    """Comando que Windows ejecuta al iniciar sesión (exe compilado o script en desarrollo)."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --autostart'
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    return f'"{pyw if pyw.exists() else sys.executable}" "{Path(__file__).resolve()}" --autostart'
+
+
+def autostart_enabled() -> bool:
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, APP_NAME)
+        return True
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool) -> None:
+    """Activa/desactiva el inicio con Windows (solo para este usuario, sin permisos de admin)."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError:
+        pass
+
+
 def load_config() -> dict:
     old_appdata = DATA_DIR.parent / "SkinPeek" / "config.json"          # nombre anterior
     for path in (CONFIG, old_appdata, Path(__file__).with_name("config.json")):
@@ -1055,8 +1094,12 @@ class AboutWindow(QWidget):
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lay.addWidget(lbl)
 
+        self.autostart = QCheckBox(cursor=Qt.PointingHandCursor)
+        self.autostart.setChecked(autostart_enabled())
         self.ok = QPushButton(objectName="ok", cursor=Qt.PointingHandCursor)
         self.ok.clicked.connect(self.close)
+        lay.addSpacing(2)
+        lay.addWidget(self.autostart)
         row = QHBoxLayout()
         row.addStretch()
         row.addWidget(self.ok)
@@ -1068,6 +1111,7 @@ class AboutWindow(QWidget):
         self.sub.setText(f"{t('version')} {APP_VERSION}  ·  Created by {AUTHOR}  ·  {t('free')}")
         self.desc.setText(t("about_desc"))
         self.privacy.setText(t("privacy"))
+        self.autostart.setText(t("about_autostart"))
         self.ok.setText(t("ok"))
         if self.isVisible():
             self.adjustSize()
@@ -1188,6 +1232,20 @@ def main() -> None:
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
+
+    # Una sola copia: si ya hay una abierta, se le avisa y esta se cierra.
+    instance_name = f"{APP_NAME}-{os.environ.get('USERNAME', 'user')}"
+    probe = QLocalSocket()
+    probe.connectToServer(instance_name)
+    if probe.waitForConnected(300):
+        probe.write(b"show")
+        probe.waitForBytesWritten(300)
+        probe.disconnectFromServer()
+        return
+    QLocalServer.removeServer(instance_name)
+    instance_server = QLocalServer()
+    instance_server.listen(instance_name)
+
     icon = app_icon()
     app.setWindowIcon(icon)
     cfg = load_config()
@@ -1209,9 +1267,25 @@ def main() -> None:
     act_about.triggered.connect(about.open)
     act_quit = QAction()
     act_quit.triggered.connect(app.quit)
+    act_autostart = QAction()
+    act_autostart.setCheckable(True)
     last_status = ["st_waiting"]
 
+    def apply_autostart(on: bool) -> None:
+        set_autostart(on)
+        for w, setter in ((act_autostart, act_autostart.setChecked),
+                          (about.autostart, about.autostart.setChecked)):
+            w.blockSignals(True)
+            setter(on)
+            w.blockSignals(False)
+
+    act_autostart.toggled.connect(apply_autostart)
+    about.autostart.toggled.connect(apply_autostart)
+    if autostart_enabled():
+        apply_autostart(True)       # reescribe la ruta por si se ha movido la carpeta
+
     def retranslate_all() -> None:
+        act_autostart.setText(t("tray_autostart"))
         act_show.setText(t("tray_show"))
         act_about.setText(t("tray_about"))
         act_quit.setText(t("tray_quit"))
@@ -1235,14 +1309,28 @@ def main() -> None:
     retranslate_all()
     menu.addAction(act_show)
     menu.addAction(act_about)
+    menu.addAction(act_autostart)
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
     tray.show()
 
-    if not cfg.get("legal_seen"):          # primer arranque: aviso legal y privacidad
+    def on_second_instance() -> None:
+        conn = instance_server.nextPendingConnection()
+        if conn:
+            conn.disconnected.connect(conn.deleteLater)
+        tray.showMessage(APP_NAME, t("already_running"), icon, 4000)
+
+    instance_server.newConnection.connect(on_second_instance)
+
+    if not cfg.get("legal_seen"):          # primer arranque: aviso legal, privacidad y autoinicio
         cfg["legal_seen"] = True
         save_config(cfg)
+        # Se propone marcado; se aplica al pulsar el botón (el jugador lo ve antes de aceptar).
+        about.autostart.blockSignals(True)
+        about.autostart.setChecked(True)
+        about.autostart.blockSignals(False)
+        about.ok.clicked.connect(lambda: apply_autostart(about.autostart.isChecked()))
         about.open()
 
     if "--demo" in sys.argv:
