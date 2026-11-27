@@ -44,7 +44,7 @@ urllib3.disable_warnings()  # el cliente usa un certificado autofirmado
 EVENT = "OnJsonApiEvent_lol-champ-select_v1_session"
 PHASE_EVENT = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"
 APP_NAME = "ShowMeMySkins"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 AUTHOR = "ItsBuski"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG = DATA_DIR / "config.json"
@@ -1322,6 +1322,11 @@ def main() -> None:
         tray.showMessage(APP_NAME, t("already_running"), icon, 4000)
 
     instance_server.newConnection.connect(on_second_instance)
+
+    # Aviso al abrirlo a mano: si no estás en selección de campeón, no se ve nada más.
+    # (No al iniciarse con Windows, para no sacar una notificación en cada arranque.)
+    if "--autostart" not in sys.argv:
+        QTimer.singleShot(600, lambda: tray.showMessage(APP_NAME, t("started"), icon, 6000))
 
     if not cfg.get("legal_seen"):          # primer arranque: aviso legal, privacidad y autoinicio
         cfg["legal_seen"] = True

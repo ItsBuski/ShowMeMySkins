@@ -1,4 +1,4 @@
-ShowMeMySkins 1.2.0 - Created by ItsBuski
+ShowMeMySkins 1.2.1 - Created by ItsBuski
 =========================================
 
 Muestra, en la selección de campeón, las skins y cromas que tienes del campeón

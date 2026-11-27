@@ -104,7 +104,7 @@ To build the distributable `.exe` and zip:
 .\build.bat
 ```
 
-The output is `dist\ShowMeMySkins-1.2.0-win64.zip`. When releasing a new version, update
+The output is `dist\ShowMeMySkins-1.2.1-win64.zip`. When releasing a new version, update
 `APP_VERSION` in `overlay.py`, `version_info.txt`, and the zip name in `build.bat`.
 
 ## Follow ItsBuski
