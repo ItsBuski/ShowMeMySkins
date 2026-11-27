@@ -1,0 +1,100 @@
+<p align="center">
+  <img src="docs/icon.png" width="96" alt="ShowMeMySkins icon">
+</p>
+
+<h1 align="center">ShowMeMySkins</h1>
+
+<p align="center">
+  See which skins and chromas you own for a champion <b>before you lock in</b>.<br>
+  Free · Windows · Created by <b>ItsBuski</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/ItsBuski/ShowMeMySkins/releases/latest"><b>⬇ Download the latest version</b></a>
+</p>
+
+---
+
+<p align="center">
+  <img src="docs/overlay.png" height="420" alt="Overlay showing owned skins">
+  &nbsp;
+  <img src="docs/preview.png" height="420" alt="Skin preview with splash art and in-game chroma models">
+</p>
+
+## What it does
+
+- During champion select, **click a champion** (without locking it) and a small overlay lists
+  the skins you own for it, with how many chromas you have of each.
+- **Hover a skin** to see its splash art and the in-game model of each chroma.
+  Chromas you don't own are marked with a lock.
+- Tick *"Mostrar también las que no tengo"* to also show the skins you don't own, in grey.
+- The overlay opens by itself in champion select and **closes when you lock in** or leave.
+- You can drag it anywhere. It remembers its position.
+
+## How to use it
+
+1. Download `ShowMeMySkins-x.y.z-win64.zip` from
+   [Releases](https://github.com/ItsBuski/ShowMeMySkins/releases/latest) and unzip it anywhere.
+2. Run `ShowMeMySkins.exe`, before or after opening the game client.
+3. Go into champion select and click a champion.
+
+The app lives in the system tray, next to the clock, with *Show*, *About* and *Exit* options.
+Windows 11 may hide new tray icons behind the `^` arrow; you can drag the icon onto the taskbar.
+
+> Windows SmartScreen may warn you the first time because the app is new and not code-signed.
+> Click *More info → Run anyway*. The full source code is in this repository.
+
+## Privacy and safety
+
+- **Everything runs on your PC.** ShowMeMySkins only reads data from the game client running
+  on your computer, through the client's local API (`127.0.0.1`).
+- It **does not collect, store, or send any data** anywhere. The only file it writes is its
+  window position, in `%APPDATA%\ShowMeMySkins\config.json`.
+- It **does not modify or inject into** the client or the game, and does not read game memory.
+  It is a separate window.
+- It only shows your own cosmetics, which you can already see in the client. It gives no
+  competitive information.
+
+<details>
+<summary>League Client API endpoints used (read-only)</summary>
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /lol-summoner/v1/current-summoner` | Local player's id, to read their inventory |
+| `GET /lol-champ-select/v1/session` + WebSocket event | Selected champion and lock-in detection |
+| `GET /lol-gameflow/v1/gameflow-phase` + WebSocket event | Hide the overlay when leaving champion select |
+| `GET /lol-champions/v1/inventories/{summonerId}/champions/{championId}` | Skins and chromas with ownership |
+| `GET /lol-game-data/assets/...` | Skin and chroma images served by the client |
+
+</details>
+
+## Build from source
+
+Requires Windows and Python 3.12.
+
+```powershell
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe overlay.py          # run
+.venv\Scripts\python.exe overlay.py --demo   # run with fake data, no client needed
+```
+
+To build the distributable `.exe` and zip:
+
+```powershell
+.venv\Scripts\python.exe -m pip install pyinstaller
+.\build.bat
+```
+
+The output is `dist\ShowMeMySkins-1.0.0-win64.zip`. When releasing a new version, update
+`APP_VERSION` in `overlay.py`, `version_info.txt`, and the zip name in `build.bat`.
+
+## License
+
+Freeware, free to use. See [LICENSE](LICENSE).
+
+## Legal
+
+ShowMeMySkins isn't endorsed by Riot Games and doesn't reflect the views or opinions of Riot
+Games or anyone officially involved in producing or managing Riot Games properties. Riot Games,
+and all associated properties are trademarks or registered trademarks of Riot Games, Inc.

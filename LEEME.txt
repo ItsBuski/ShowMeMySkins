@@ -1,0 +1,28 @@
+ShowMeMySkins 1.0.0 - Created by ItsBuski
+=========================================
+
+Muestra, en la selección de campeón, las skins y cromas que tienes del campeón
+que hayas seleccionado (clic sin bloquear). Gratuito.
+
+USO
+- Abre ShowMeMySkins.exe (antes o después del cliente del juego).
+- Aparece sola en la selección de campeón y se cierra al hacer lock in o al salir.
+- Pasa el ratón por una skin para ver el splash y el modelo ingame de sus cromas.
+- Icono en la bandeja del sistema (junto al reloj): Mostrar / Acerca de / Salir.
+
+PRIVACIDAD
+Todo funciona en tu ordenador. ShowMeMySkins solo lee datos del cliente del juego abierto
+en tu PC; no recoge, guarda ni envía ningún dato a ningún servidor. Solo guarda la
+posición de la ventana en %APPDATA%\ShowMeMySkins\config.json.
+
+No modifica ni inyecta nada en el cliente ni en el juego.
+
+AVISO LEGAL
+ShowMeMySkins isn't endorsed by Riot Games and doesn't reflect the views or opinions of
+Riot Games or anyone officially involved in producing or managing Riot Games
+properties. Riot Games, and all associated properties are trademarks or registered
+trademarks of Riot Games, Inc.
+
+LICENCIA
+Freeware: uso gratuito. No se permite venderlo ni redistribuirlo modificado.
+Se ofrece "tal cual", sin garantías.

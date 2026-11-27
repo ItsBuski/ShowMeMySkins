@@ -1,0 +1,1206 @@
+"""Overlay de skins para la selección de campeón de League of Legends.
+
+Lee la LCU API (la API local que expone el propio cliente) y, cuando haces clic
+en un campeón en la selección (sin bloquearlo), muestra qué skins tienes de él.
+No modifica ni inyecta nada en el cliente: solo lee datos y pinta una ventana aparte.
+
+Uso:
+    python overlay.py          # modo normal (espera a la selección de campeón)
+    python overlay.py --demo   # datos inventados, para ver la ventana sin el cliente
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import ssl
+import sys
+import threading
+import time
+from pathlib import Path
+
+import psutil
+import requests
+import urllib3
+import websocket
+from PySide6.QtCore import (
+    Property, QBuffer, QByteArray, QEasingCurve, QIODevice, QObject, QPoint, QPointF,
+    QPropertyAnimation, QRect, QRectF, QSequentialAnimationGroup, Qt, QTimer, Signal,
+)
+from PySide6.QtGui import (
+    QAction, QColor, QCursor, QFont, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+)
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
+    QScrollArea, QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+urllib3.disable_warnings()  # el cliente usa un certificado autofirmado
+
+EVENT = "OnJsonApiEvent_lol-champ-select_v1_session"
+PHASE_EVENT = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"
+APP_NAME = "ShowMeMySkins"
+APP_VERSION = "1.0.0"
+AUTHOR = "ItsBuski"
+DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+CONFIG = DATA_DIR / "config.json"
+
+# Aviso legal obligatorio de Riot (General Policies → Core Policies), visible para el jugador.
+LEGAL_EN = (f"{APP_NAME} isn't endorsed by Riot Games and doesn't reflect the views or opinions "
+            "of Riot Games or anyone officially involved in producing or managing Riot Games "
+            "properties. Riot Games, and all associated properties are trademarks or registered "
+            "trademarks of Riot Games, Inc.")
+LEGAL_ES = (f"{APP_NAME} no está respaldado por Riot Games y no refleja las opiniones de Riot Games "
+            "ni de nadie involucrado oficialmente en la producción o gestión de sus propiedades. "
+            "Riot Games y todas sus propiedades asociadas son marcas comerciales o marcas "
+            "registradas de Riot Games, Inc.")
+PRIVACY_ES = ("Privacidad: todo funciona en tu ordenador. Solo lee datos del cliente del juego "
+              "abierto en tu PC; no recoge, guarda ni envía ningún dato a ningún servidor.")
+DEFAULT_LOCKFILES = [Path(r"C:\Riot Games\League of Legends\lockfile")]
+
+
+# ----------------------------------------------------------------------------- config
+def load_config() -> dict:
+    old_appdata = DATA_DIR.parent / "SkinPeek" / "config.json"          # nombre anterior
+    for path in (CONFIG, old_appdata, Path(__file__).with_name("config.json")):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+    return {}
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------------- LCU
+def _parse_lockfile(path: Path) -> tuple[int, str] | None:
+    try:
+        _name, _pid, port, password, _proto = path.read_text().strip().split(":")
+        return int(port), password
+    except Exception:
+        return None
+
+
+def find_credentials() -> tuple[int, str] | None:
+    """Puerto y contraseña de la LCU API: primero por la línea de comandos del
+    proceso LeagueClientUx, y si no se puede, por el archivo lockfile."""
+    lockfiles = list(DEFAULT_LOCKFILES)
+    for proc in psutil.process_iter(["name"]):
+        if proc.info["name"] != "LeagueClientUx.exe":
+            continue
+        port = token = None
+        try:
+            for arg in proc.cmdline():
+                if arg.startswith("--app-port="):
+                    port = arg.split("=", 1)[1]
+                elif arg.startswith("--remoting-auth-token="):
+                    token = arg.split("=", 1)[1]
+            lockfiles.insert(0, Path(proc.exe()).parent / "lockfile")
+        except (psutil.AccessDenied, psutil.NoSuchProcess):
+            pass
+        if port and token:
+            return int(port), token
+    for lock in lockfiles:
+        if lock.exists() and (creds := _parse_lockfile(lock)):
+            return creds
+    return None
+
+
+class Lcu:
+    def __init__(self, port: int, token: str):
+        self.port, self.token = port, token
+        self.base = f"https://127.0.0.1:{port}"
+        self.http = requests.Session()
+        self.http.auth = ("riot", token)
+        self.http.verify = False
+
+    def get(self, path: str):
+        r = self.http.get(self.base + path, timeout=5)
+        r.raise_for_status()
+        return r.json()
+
+    def raw(self, path: str) -> bytes | None:
+        try:
+            r = self.http.get(self.base + path, timeout=5)
+            return r.content if r.ok else None
+        except requests.RequestException:
+            return None
+
+
+LOCKED = -1   # estado: el jugador ya ha bloqueado su campeón
+
+
+def has_locked_in(session: dict) -> bool:
+    """True si el jugador local ya ha hecho lock in de su campeón."""
+    me = session.get("localPlayerCellId")
+    return any(a.get("actorCellId") == me and a.get("type") == "pick" and a.get("completed")
+               for group in session.get("actions", []) for a in group)
+
+
+def current_champion(session: dict) -> int:
+    """Campeón que el jugador local tiene seleccionado (clicado) o bloqueado."""
+    me = session.get("localPlayerCellId")
+    for group in session.get("actions", []):
+        for action in group:
+            if (action.get("actorCellId") == me and action.get("type") == "pick"
+                    and action.get("isInProgress") and action.get("championId")):
+                return action["championId"]
+    for member in session.get("myTeam", []):
+        if member.get("cellId") == me:
+            return member.get("championId") or member.get("championPickIntent") or 0
+    return 0
+
+
+# ----------------------------------------------------------------------------- worker
+class Bridge(QObject):
+    status = Signal(str)                 # texto para la bandeja
+    waiting = Signal()                   # en selección, sin campeón clicado
+    champion = Signal(int, str, list)    # generación, nombre, skins
+    hidden = Signal()                    # fuera de la selección de campeón
+
+
+class LcuWorker(threading.Thread):
+    def __init__(self, bridge: Bridge, loader=None):
+        super().__init__(daemon=True)
+        self.bridge = bridge
+        self.loader = loader
+        self.lcu: Lcu | None = None
+        self.summoner_id = 0
+        self.current = None
+        self.generation = 0
+        self.cache: dict[int, tuple[str, list]] = {}
+
+    def run(self) -> None:
+        while True:
+            creds = find_credentials()
+            if not creds:
+                self.bridge.status.emit("Esperando al cliente de LoL…")
+                time.sleep(3)
+                continue
+            lcu = Lcu(*creds)
+            try:
+                self.summoner_id = lcu.get("/lol-summoner/v1/current-summoner")["summonerId"]
+            except Exception:
+                self.bridge.status.emit("Cliente arrancando…")
+                time.sleep(3)
+                continue
+            self.lcu, self.cache, self.current = lcu, {}, None
+            if self.loader is not None:
+                self.loader.lcu = lcu
+            self.bridge.status.emit("Conectado al cliente")
+            try:
+                self.on_session(lcu.get("/lol-champ-select/v1/session"))
+            except Exception:
+                self.on_session(None)
+            self.listen(lcu)
+            self.on_session(None)
+            time.sleep(2)
+
+    def listen(self, lcu: Lcu) -> None:
+        auth = base64.b64encode(f"riot:{lcu.token}".encode()).decode()
+        ws = websocket.WebSocket(sslopt={"cert_reqs": ssl.CERT_NONE})
+        try:
+            ws.connect(f"wss://127.0.0.1:{lcu.port}/",
+                       header=[f"Authorization: Basic {auth}"], suppress_origin=True)
+            ws.send(json.dumps([5, EVENT]))
+            ws.send(json.dumps([5, PHASE_EVENT]))
+            ws.settimeout(2)
+            while True:
+                try:
+                    msg = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    self.check_phase(lcu)   # red de seguridad por si se pierde algún evento
+                    continue
+                if not msg:
+                    continue
+                data = json.loads(msg)
+                if len(data) != 3 or data[0] != 8:
+                    continue
+                payload = data[2]
+                if data[1] == EVENT:
+                    self.on_session(None if payload.get("eventType") == "Delete"
+                                    else payload.get("data"))
+                elif data[1] == PHASE_EVENT and payload.get("data") != "ChampSelect":
+                    self.on_session(None)
+        except Exception:
+            self.bridge.status.emit("Conexión con el cliente perdida, reintentando…")
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    def check_phase(self, lcu: Lcu) -> None:
+        if self.current is None:
+            return
+        try:
+            phase = lcu.get("/lol-gameflow/v1/gameflow-phase")
+        except Exception:
+            phase = None
+        if phase != "ChampSelect":
+            self.on_session(None)
+
+    def on_session(self, session: dict | None) -> None:
+        if not session:
+            if self.current is not None:
+                self.current = None
+                self.bridge.hidden.emit()
+            return
+        if self.current == LOCKED:
+            return                      # ya bloqueado: no se vuelve a abrir hasta la próxima selección
+        if has_locked_in(session):
+            self.current = LOCKED
+            self.generation += 1
+            self.bridge.hidden.emit()
+            return
+        champ = current_champion(session)
+        if champ == self.current:
+            return
+        self.current = champ
+        self.generation += 1
+        if not champ:
+            self.bridge.waiting.emit()
+            return
+        threading.Thread(target=self.load, args=(champ, self.generation), daemon=True).start()
+
+    def load(self, champ: int, gen: int) -> None:
+        if champ in self.cache:
+            name, skins = self.cache[champ]
+        else:
+            lcu = self.lcu
+            try:
+                data = lcu.get(f"/lol-champions/v1/inventories/{self.summoner_id}/champions/{champ}")
+            except Exception:
+                return
+            skins = []
+            for s in data.get("skins", []):
+                if s.get("isBase"):
+                    continue
+                chromas = s.get("chromas") or []
+                skins.append({
+                    "name": s.get("name", "?"),
+                    "owned": bool(s.get("ownership", {}).get("owned")),
+                    "chromas_owned": sum(1 for c in chromas if c.get("ownership", {}).get("owned")),
+                    "chromas_total": len(chromas),
+                    "image": lcu.raw(s["tilePath"]) if s.get("tilePath") else None,
+                    "splash": s.get("splashPath"),
+                    "model": s.get("chromaPath"),   # render del modelo (solo skins con cromas)
+                    "chromas": [{
+                        "name": c.get("name", ""),
+                        "owned": bool(c.get("ownership", {}).get("owned")),
+                        "colors": c.get("colors") or [],
+                        "path": c.get("chromaPath"),
+                    } for c in chromas],
+                })
+            name = data.get("name", "?")
+            self.cache[champ] = (name, skins)
+        if gen == self.generation:
+            self.bridge.champion.emit(gen, name, skins)
+
+
+# ----------------------------------------------------------------------------- UI
+TILE = 100            # lado de cada miniatura (px)
+CELL_TEXT = 54        # alto reservado bajo la miniatura (nombre + cromas)
+COLUMNS = 4
+GAP = 10
+GOLD = QColor("#c8aa6e")
+GOLD_DARK = QColor("#463714")
+TEXT = QColor("#f0e6d2")
+TEXT_DIM = QColor("#a09b8c")
+TEAL = QColor("#0ac8b9")
+PANEL_BG = QColor(9, 12, 17, 242)
+
+
+def ui_font(px: float, weight=QFont.DemiBold) -> QFont:
+    f = QFont("Segoe UI")
+    f.setPixelSize(int(px))
+    f.setWeight(weight)
+    f.setHintingPreference(QFont.PreferFullHinting)
+    return f
+
+
+def draw_text(p: QPainter, rect: QRectF, flags, text: str, color: QColor, font: QFont) -> None:
+    """Texto con sombra negra para que se lea sobre cualquier fondo."""
+    p.setFont(font)
+    p.setPen(QColor(0, 0, 0, 210))
+    p.drawText(rect.translated(0, 1.5), flags, text)
+    p.setPen(color)
+    p.drawText(rect, flags, text)
+
+
+def draw_cover(p: QPainter, img, rect: QRectF) -> None:
+    """Dibuja img (QPixmap/QImage) llenando rect y recortando lo que sobre, centrado."""
+    iw, ih = img.width(), img.height()
+    if not iw or not ih:
+        return
+    scale = max(rect.width() / iw, rect.height() / ih)
+    sw, sh = rect.width() / scale, rect.height() / scale
+    src = QRectF((iw - sw) / 2, (ih - sh) / 2, sw, sh)
+    if isinstance(img, QPixmap):
+        p.drawPixmap(rect, img, src)
+    else:
+        p.drawImage(rect, img, src)
+
+
+def draw_contain(p: QPainter, img: QPixmap, rect: QRectF) -> None:
+    scale = min(rect.width() / img.width(), rect.height() / img.height())
+    w, h = img.width() * scale, img.height() * scale
+    p.drawPixmap(QRectF(rect.center().x() - w / 2, rect.center().y() - h / 2, w, h),
+                 img, QRectF(img.rect()))
+
+
+def draw_lock(p: QPainter, c: QPointF, r: float = 10) -> None:
+    """Candado pequeño dentro de un círculo oscuro, centrado en c."""
+    p.save()
+    p.setPen(QPen(QColor(120, 90, 40), 1.2))
+    p.setBrush(QColor(8, 10, 14, 225))
+    p.drawEllipse(c, r, r)
+    s = r / 10
+    p.setPen(QPen(TEXT, 1.7 * s, Qt.SolidLine, Qt.RoundCap))
+    p.setBrush(Qt.NoBrush)
+    p.drawArc(QRectF(c.x() - 3.3 * s, c.y() - 6.2 * s, 6.6 * s, 7.4 * s), 0, 180 * 16)
+    p.drawLine(QPointF(c.x() - 3.3 * s, c.y() - 2.5 * s), QPointF(c.x() - 3.3 * s, c.y() - 1 * s))
+    p.drawLine(QPointF(c.x() + 3.3 * s, c.y() - 2.5 * s), QPointF(c.x() + 3.3 * s, c.y() - 1 * s))
+    p.setPen(Qt.NoPen)
+    p.setBrush(TEXT)
+    p.drawRoundedRect(QRectF(c.x() - 5 * s, c.y() - 1.2 * s, 10 * s, 7.6 * s), 1.6 * s, 1.6 * s)
+    p.setBrush(QColor(8, 10, 14))
+    p.drawEllipse(QPointF(c.x(), c.y() + 2.4 * s), 1.2 * s, 1.2 * s)
+    p.restore()
+
+
+def lerp_color(a: QColor, b: QColor, t: float) -> QColor:
+    return QColor(int(a.red() + (b.red() - a.red()) * t),
+                  int(a.green() + (b.green() - a.green()) * t),
+                  int(a.blue() + (b.blue() - a.blue()) * t))
+
+
+class WindowFader(QObject):
+    """Fundido de opacidad de una ventana con una sola animación reutilizable
+    (las animaciones que se autodestruyen no se pueden parar luego con seguridad)."""
+
+    def __init__(self, window: QWidget):
+        super().__init__(window)
+        self.window = window
+        self.hiding = False
+        self.anim = QPropertyAnimation(window, b"windowOpacity", self)
+        self.anim.finished.connect(self._finished)
+
+    def fade_in(self, ms: int = 220) -> None:
+        self.hiding = False
+        self._run(1.0, ms, QEasingCurve.OutCubic)
+
+    def fade_out(self, ms: int = 160) -> None:
+        self.hiding = True
+        self._run(0.0, ms, QEasingCurve.InCubic)
+
+    def _run(self, end: float, ms: int, curve) -> None:
+        self.anim.stop()
+        self.anim.setDuration(ms)
+        self.anim.setEasingCurve(curve)
+        self.anim.setStartValue(self.window.windowOpacity())
+        self.anim.setEndValue(end)
+        self.anim.start()
+
+    def _finished(self) -> None:
+        if self.hiding:
+            self.window.hide()
+            self.hiding = False
+            if hasattr(self.window, "on_hidden"):
+                self.window.on_hidden()
+
+
+def animate(target, prop: bytes, end, ms: int, curve=QEasingCurve.OutCubic, start=None):
+    anim = QPropertyAnimation(target, prop, target)
+    anim.setDuration(ms)
+    anim.setEasingCurve(curve)
+    if start is not None:
+        anim.setStartValue(start)
+    anim.setEndValue(end)
+    anim.start(QPropertyAnimation.DeleteWhenStopped)
+    return anim
+
+
+class ImageLoader(QObject):
+    """Descarga imágenes de la LCU en segundo plano y las guarda en caché."""
+    ready = Signal(str)
+    _raw = Signal(str, bytes)
+
+    def __init__(self):
+        super().__init__()
+        self.lcu: Lcu | None = None
+        self.cache: dict[str, QPixmap] = {}
+        self.pending: set[str] = set()
+        self._raw.connect(self._store)
+
+    def get(self, path: str | None) -> QPixmap | None:
+        if not path:
+            return None
+        if path in self.cache:
+            return self.cache[path]
+        if path not in self.pending and self.lcu is not None:
+            self.pending.add(path)
+            lcu = self.lcu
+            threading.Thread(target=lambda: self._raw.emit(path, lcu.raw(path) or b""),
+                             daemon=True).start()
+        return None
+
+    def _store(self, path: str, data: bytes) -> None:
+        self.pending.discard(path)
+        pm = QPixmap()
+        if data and pm.loadFromData(data):
+            self.cache[path] = pm
+            self.ready.emit(path)
+
+
+# --- miniatura de skin -------------------------------------------------------
+class Tile(QWidget):
+    hovered = Signal(object)
+    unhovered = Signal(object)
+
+    def __init__(self, skin: dict, parent=None):
+        super().__init__(parent)
+        self.skin = skin
+        self.setFixedSize(TILE, TILE + CELL_TEXT)
+        self.setAttribute(Qt.WA_Hover)
+        self._zoom, self._glow, self._reveal = 1.0, 0.0, 0.0
+
+        img = QImage()
+        if not skin.get("image") or not img.loadFromData(skin["image"]):
+            img = QImage(TILE, TILE, QImage.Format_RGB32)
+            img.fill(QColor("#1e2328"))
+        big = int(TILE * 1.3)
+        img = img.scaled(big, big, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        skin["_qimg"] = img  # la usa la preview como imagen provisional
+        self._img = img if skin["owned"] else img.convertToFormat(QImage.Format_Grayscale8)
+
+    # propiedades animables
+    def _get_zoom(self): return self._zoom
+    def _set_zoom(self, v): self._zoom = v; self.update()
+    def _get_glow(self): return self._glow
+    def _set_glow(self, v): self._glow = v; self.update()
+    def _get_reveal(self): return self._reveal
+    def _set_reveal(self, v): self._reveal = v; self.update()
+    zoom = Property(float, _get_zoom, _set_zoom)
+    glow = Property(float, _get_glow, _set_glow)
+    reveal = Property(float, _get_reveal, _set_reveal)
+
+    def play_reveal(self, delay_ms: int) -> None:
+        group = QSequentialAnimationGroup(self)
+        group.addPause(delay_ms)
+        a = QPropertyAnimation(self, b"reveal", group)
+        a.setDuration(320)
+        a.setStartValue(0.0)
+        a.setEndValue(1.0)
+        a.setEasingCurve(QEasingCurve.OutCubic)
+        group.addAnimation(a)
+        group.start(QSequentialAnimationGroup.DeleteWhenStopped)
+
+    def enterEvent(self, e):
+        animate(self, b"zoom", 1.14, 260)
+        animate(self, b"glow", 1.0, 180)
+        self.hovered.emit(self)
+
+    def leaveEvent(self, e):
+        animate(self, b"zoom", 1.0, 320)
+        animate(self, b"glow", 0.0, 260)
+        self.unhovered.emit(self)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform
+                         | QPainter.TextAntialiasing)
+        r = self._reveal
+        p.setOpacity(r)
+        p.translate(0, (1 - r) * 12)
+        owned, g = self.skin["owned"], self._glow
+
+        box = QRectF(1, 1, TILE - 2, TILE - 2)
+        clip = QPainterPath()
+        clip.addRoundedRect(box, 7, 7)
+        p.save()
+        p.setClipPath(clip)
+        if not owned:
+            p.setOpacity(r * (0.42 + 0.4 * g))
+        size = TILE * self._zoom
+        draw_cover(p, self._img, QRectF((TILE - size) / 2, (TILE - size) / 2, size, size))
+        p.restore()
+
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(lerp_color(GOLD_DARK, GOLD, g) if owned else QColor(60, 60, 60),
+                      1.2 + 1.3 * g))
+        p.drawRoundedRect(box, 7, 7)
+
+        name_color = TEXT if owned else lerp_color(QColor("#7e7b74"), TEXT, g * 0.6)
+        draw_text(p, QRectF(0, TILE + 5, TILE, 34), Qt.TextWordWrap | Qt.AlignLeft | Qt.AlignTop,
+                  self.skin["name"], name_color, ui_font(12.5))
+        if self.skin["chromas_total"]:
+            draw_text(p, QRectF(0, TILE + 39, TILE, 16), Qt.AlignLeft | Qt.AlignTop,
+                      f"{self.skin['chromas_owned']}/{self.skin['chromas_total']} cromas",
+                      TEAL, ui_font(11.5, QFont.Bold))
+
+
+# --- panel grande de preview ---------------------------------------------------
+class Preview(QWidget):
+    W = 540
+    PAD = 14
+    MODEL_COLS = 5
+    MODEL_CELL = 92
+    MODEL_TEXT = 18
+
+    def __init__(self, loader: ImageLoader):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.loader = loader
+        loader.ready.connect(self._on_ready)
+        self.skin: dict | None = None
+        self._old: QPixmap | None = None
+        self._mix = 1.0
+        self._arrived: dict[str, float] = {}
+        self.fader = WindowFader(self)
+
+    def _get_mix(self): return self._mix
+    def _set_mix(self, v): self._mix = v; self.update()
+    mix = Property(float, _get_mix, _set_mix)
+
+    # --- geometría
+    @property
+    def splash_h(self) -> int:
+        return int((self.W - 2 * self.PAD) * 9 / 16)
+
+    def _models(self, skin: dict) -> list[tuple[str | None, bool, list]]:
+        if not skin.get("model"):
+            return []
+        items = [(skin["model"], skin["owned"], [])]
+        items += [(c["path"], c["owned"], c["colors"]) for c in skin.get("chromas", []) if c["path"]]
+        return items
+
+    def _height_for(self, skin: dict) -> int:
+        n = len(self._models(skin))
+        if not n:   # sin render del modelo: solo el splash
+            return self.PAD + self.splash_h + self.PAD
+        rows = (n + self.MODEL_COLS - 1) // self.MODEL_COLS
+        body = rows * (self.MODEL_CELL + self.MODEL_TEXT + 8)
+        return self.PAD + self.splash_h + 14 + 22 + body + self.PAD
+
+    # --- mostrar / ocultar
+    def show_skin(self, skin: dict, anchor: QRect) -> None:
+        if skin is self.skin and self.isVisible() and not self._hiding:
+            return
+        self.loader.get(skin.get("splash"))
+        for path, _, _ in self._models(skin):
+            self.loader.get(path)
+
+        was_visible = self.isVisible() and not self._hiding and self.skin is not None
+        if was_visible:
+            dpr = self.devicePixelRatioF()
+            snap = QPixmap(int(self.width() * dpr), int(self.height() * dpr))
+            snap.setDevicePixelRatio(dpr)
+            snap.fill(Qt.transparent)
+            sp = QPainter(snap)
+            sp.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+            self._paint_content(sp, self.skin)
+            sp.end()
+            self._old = snap
+            animate(self, b"mix", 1.0, 200, start=0.0)
+        else:
+            self._old, self._mix = None, 1.0
+
+        self.skin = skin
+        h = self._height_for(skin)
+        screen = QApplication.screenAt(anchor.center()) or QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        x = anchor.left() - self.W - 12
+        from_dx = 14
+        if x < area.left():
+            x, from_dx = anchor.right() + 12, -14
+        y = max(area.top(), min(anchor.top(), area.bottom() - h))
+        self.setFixedSize(self.W, h)
+
+        if not was_visible:
+            if not self.isVisible():
+                self.setWindowOpacity(0.0)
+                self.move(x + from_dx, y)
+                self.show()
+            self.fader.fade_in(180)
+            animate(self, b"pos", QPoint(x, y), 240)
+        else:
+            self.move(x, y)
+        self.update()
+
+    @property
+    def _hiding(self) -> bool:
+        return self.fader.hiding
+
+    def hide_soft(self) -> None:
+        if not self.isVisible() or self._hiding:
+            return
+        self.fader.fade_out(150)
+
+    def on_hidden(self) -> None:
+        self.skin = None
+        self._old = None
+
+    def _on_ready(self, path: str) -> None:
+        self._arrived[path] = time.monotonic()
+        if self.skin and (path == self.skin.get("splash")
+                          or any(path == m[0] for m in self._models(self.skin))):
+            self.update()
+
+    def _alpha(self, path: str) -> float:
+        """Fundido de 250 ms para las imágenes que acaban de llegar."""
+        t = self._arrived.get(path)
+        if t is None:
+            return 1.0
+        a = (time.monotonic() - t) / 0.25
+        if a < 1:
+            QTimer.singleShot(16, self.update)
+        return min(1.0, a)
+
+    # --- dibujo
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform
+                         | QPainter.TextAntialiasing)
+        p.setPen(QPen(QColor("#785a28"), 1.2))
+        p.setBrush(PANEL_BG)
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+        if self.skin is None:
+            return
+        if self._old is not None and self._mix < 1:
+            p.setOpacity(1 - self._mix)
+            p.drawPixmap(0, 0, self._old)
+        p.setOpacity(self._mix)
+        self._paint_content(p, self.skin)
+
+    def _paint_content(self, p: QPainter, skin: dict) -> None:
+        base_opacity = p.opacity()
+        pad, w = self.PAD, self.W - 2 * self.PAD
+        rect = QRectF(pad, pad, w, self.splash_h)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 9, 9)
+        p.save()
+        p.setClipPath(clip)
+        if skin.get("_qimg") is not None:
+            draw_cover(p, skin["_qimg"], rect)          # provisional (miniatura ampliada)
+        splash = self.loader.cache.get(skin.get("splash") or "")
+        if splash:
+            p.setOpacity(base_opacity * self._alpha(skin["splash"]))
+            draw_cover(p, splash, rect)
+            p.setOpacity(base_opacity)
+        grad = QLinearGradient(0, rect.bottom() - 110, 0, rect.bottom())
+        grad.setColorAt(0, QColor(0, 0, 0, 0))
+        grad.setColorAt(1, QColor(0, 0, 0, 215))
+        p.fillRect(QRectF(rect.left(), rect.bottom() - 110, rect.width(), 110), grad)
+        p.restore()
+        p.setPen(QPen(GOLD_DARK, 1.2))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(rect, 9, 9)
+
+        draw_text(p, QRectF(rect.left() + 14, rect.bottom() - 62, rect.width() - 28, 30),
+                  Qt.AlignLeft | Qt.AlignVCenter, skin["name"], QColor("#ffffff"),
+                  ui_font(22, QFont.Bold))
+        status = "✔  La tienes" if skin["owned"] else "No la tienes"
+        info = status
+        if skin.get("chromas_total"):
+            info += f"   ·   {skin['chromas_owned']}/{skin['chromas_total']} cromas"
+        draw_text(p, QRectF(rect.left() + 14, rect.bottom() - 32, rect.width() - 28, 22),
+                  Qt.AlignLeft | Qt.AlignVCenter, info, GOLD if skin["owned"] else TEXT_DIM,
+                  ui_font(14))
+
+        models = self._models(skin)
+        if not models:
+            return
+        y = rect.bottom() + 14
+        draw_text(p, QRectF(pad, y, w, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                  "MODELO INGAME", TEXT_DIM, ui_font(12, QFont.Bold))
+        y += 22
+        cell, gap = self.MODEL_CELL, (w - self.MODEL_COLS * self.MODEL_CELL) / (self.MODEL_COLS - 1)
+        for i, (path, owned, colors) in enumerate(models):
+            cx = pad + (i % self.MODEL_COLS) * (cell + gap)
+            cy = y + (i // self.MODEL_COLS) * (cell + self.MODEL_TEXT + 8)
+            box = QRectF(cx, cy, cell, cell)
+            p.setPen(QPen(GOLD if owned else QColor(55, 55, 55), 1.6 if owned else 1))
+            p.setBrush(QColor("#1a1f26"))
+            p.drawRoundedRect(box, 8, 8)
+            pm = self.loader.cache.get(path or "")
+            if pm:
+                p.setOpacity(base_opacity * self._alpha(path) * (1.0 if owned else 0.6))
+                draw_contain(p, pm, box.adjusted(4, 4, -4, -4))
+                p.setOpacity(base_opacity)
+            if not owned:
+                draw_lock(p, QPointF(box.right() - 13, box.bottom() - 13))
+            if i == 0:
+                label_rect = QRectF(cx, cy + cell + 2, cell, self.MODEL_TEXT)
+                draw_text(p, label_rect, Qt.AlignCenter, "Base", TEXT if owned else TEXT_DIM,
+                          ui_font(11.5))
+            else:
+                n = max(1, len(colors))
+                for k, col in enumerate(colors or ["#555555"]):
+                    dx = cx + cell / 2 + (k - (n - 1) / 2) * 14
+                    p.setPen(QPen(QColor(0, 0, 0, 180), 1))
+                    p.setBrush(QColor(col))
+                    if not owned:
+                        p.setOpacity(base_opacity * 0.45)
+                    p.drawEllipse(QPointF(dx, cy + cell + 10), 5, 5)
+                    p.setOpacity(base_opacity)
+
+
+# --- ventana principal ---------------------------------------------------------
+STYLE = """
+#panel { background: rgba(9, 12, 17, 242); border: 1px solid #785a28; border-radius: 12px; }
+QLabel { color: #f0e6d2; font-family: 'Segoe UI'; }
+#title { font-size: 19px; font-weight: 700; color: #c8aa6e; }
+#count { font-size: 14px; font-weight: 600; color: #cdbe91; }
+#hint  { font-size: 15px; font-weight: 600; color: #cdbe91; padding: 20px 6px; }
+QCheckBox { color: #cdbe91; font-family: 'Segoe UI'; font-size: 13px; font-weight: 600; spacing: 8px; }
+QCheckBox::indicator { width: 15px; height: 15px; border: 1px solid #785a28; border-radius: 3px; background: #1e2328; }
+QCheckBox::indicator:checked { background: #c8aa6e; }
+QPushButton#close { color: #a09b8c; background: transparent; border: none; font-size: 20px; }
+QPushButton#close:hover { color: #f0e6d2; }
+#credit { font-size: 12px; font-weight: 700; color: #c8aa6e; }
+#legal { font-size: 11px; font-weight: 600; }
+QScrollArea, #grid { background: transparent; border: none; }
+QScrollBar:vertical { background: transparent; width: 6px; }
+QScrollBar::handle:vertical { background: #785a28; border-radius: 3px; min-height: 30px; }
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+"""
+
+
+class Overlay(QWidget):
+    def __init__(self, cfg: dict, loader: ImageLoader):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.cfg = cfg
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setStyleSheet(STYLE)
+        self.generation = -1
+        self.last: tuple[str, list] | None = None
+        self._drag: QPoint | None = None
+        self.fader = WindowFader(self)
+        self.preview = Preview(loader)
+        self._pending_skin: dict | None = None
+        self._enter_timer = QTimer(self, singleShot=True, interval=90)
+        self._enter_timer.timeout.connect(self._open_preview)
+        self._leave_timer = QTimer(self, singleShot=True, interval=160)
+        self._leave_timer.timeout.connect(self.preview.hide_soft)
+        # Vigila el cursor: si sale del overlay, la preview se quita sí o sí
+        # (Windows no siempre avisa del "leave" si el ratón sale muy rápido).
+        self._cursor_timer = QTimer(self, interval=60)
+        self._cursor_timer.timeout.connect(self._check_cursor)
+
+        panel = QFrame(objectName="panel")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(panel)
+
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(14, 10, 12, 12)
+        lay.setSpacing(6)
+        head = QHBoxLayout()
+        self.title = QLabel("Skins", objectName="title")
+        self.count = QLabel("", objectName="count")
+        close = QPushButton("×", objectName="close", cursor=Qt.PointingHandCursor)
+        close.clicked.connect(self.disappear)
+        head.addWidget(self.title)
+        head.addSpacing(6)
+        head.addWidget(self.count)
+        head.addStretch()
+        head.addWidget(close)
+        lay.addLayout(head)
+
+        self.show_all = QCheckBox("Mostrar también las que no tengo", cursor=Qt.PointingHandCursor)
+        self.show_all.setChecked(cfg.get("show_unowned", False))
+        self.show_all.toggled.connect(self._toggle_all)
+        lay.addWidget(self.show_all)
+
+        self.grid_host = QWidget(objectName="grid")
+        self.grid = QGridLayout(self.grid_host)
+        self.grid.setContentsMargins(0, 8, 0, 0)
+        self.grid.setSpacing(GAP)
+        self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.grid_host)
+        self.scroll.verticalScrollBar().valueChanged.connect(lambda _: self.preview.hide_soft())
+        lay.addWidget(self.scroll)
+
+        foot = QHBoxLayout()
+        foot.setContentsMargins(0, 2, 0, 0)
+        self.legal_link = QLabel('<a href="#" style="color:#7e7b74; text-decoration:none;">'
+                                 'Aviso legal · no respaldado por Riot Games</a>', objectName="legal")
+        self.legal_link.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        self.legal_link.setCursor(Qt.PointingHandCursor)
+        credit = QLabel(f"Created by {AUTHOR}", objectName="credit")
+        foot.addWidget(self.legal_link)
+        foot.addStretch()
+        foot.addWidget(credit)
+        lay.addLayout(foot)
+
+        self.setFixedWidth(COLUMNS * TILE + (COLUMNS - 1) * GAP + 26 + 12)
+        self.resize(self.width(), 500)
+        if "pos" in cfg:
+            self.move(*cfg["pos"])
+        else:
+            screen = QApplication.primaryScreen().availableGeometry()
+            self.move(screen.right() - self.width() - 40, screen.top() + 140)
+        self._home = self.pos()
+
+    # --- aparecer / desaparecer con animación
+    @property
+    def _hiding(self) -> bool:
+        return self.fader.hiding
+
+    def appear(self) -> None:
+        if self.isVisible() and not self._hiding:
+            return
+        if not self.isVisible():
+            self.setWindowOpacity(0.0)
+            self.move(self._home + QPoint(24, 0))
+            self.show()
+            animate(self, b"pos", self._home, 320)
+        self.fader.fade_in(260)
+
+    def disappear(self) -> None:
+        self._mouse_out()
+        if not self.isVisible() or self._hiding:
+            return
+        self.fader.fade_out(200)
+
+    # --- contenido
+    def _clear(self) -> None:
+        self.preview.hide_soft()
+        while self.grid.count():
+            w = self.grid.takeAt(0).widget()
+            if w:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def show_hint(self, text: str) -> None:
+        self.last = None
+        self._clear()
+        self.grid_host.setMinimumHeight(0)
+        self.title.setText("Skins")
+        self.count.setText("")
+        self.grid.addWidget(QLabel(text, objectName="hint", wordWrap=True), 0, 0, 1, COLUMNS)
+        self.appear()
+
+    def show_champion(self, gen: int, name: str, skins: list) -> None:
+        if gen < self.generation:
+            return
+        self.generation = gen
+        self.last = (name, skins)
+        self._render()
+        self.appear()
+
+    def _render(self) -> None:
+        if not self.last:
+            return
+        name, skins = self.last
+        self._clear()
+        self.scroll.verticalScrollBar().setValue(0)
+        owned = [s for s in skins if s["owned"]]
+        self.title.setText(name)
+        self.count.setText(f"{len(owned)}/{len(skins)} skins")
+        visible = sorted(skins, key=lambda s: not s["owned"]) if self.show_all.isChecked() else owned
+        if not visible:
+            self.grid_host.setMinimumHeight(0)
+            self.grid.addWidget(QLabel("No tienes skins de este campeón.", objectName="hint",
+                                       wordWrap=True), 0, 0, 1, COLUMNS)
+            return
+        for i, s in enumerate(visible):
+            tile = Tile(s)
+            tile.hovered.connect(self._tile_hovered)
+            tile.unhovered.connect(self._tile_left)
+            self.grid.addWidget(tile, i // COLUMNS, i % COLUMNS)
+            tile.play_reveal(min(i, 16) * 35)
+        rows = (len(visible) + COLUMNS - 1) // COLUMNS
+        self.grid_host.setMinimumHeight(8 + rows * (TILE + CELL_TEXT) + (rows - 1) * GAP)
+
+    def _toggle_all(self, checked: bool) -> None:
+        self.cfg["show_unowned"] = checked
+        save_config(self.cfg)
+        self._render()
+
+    # --- hover → preview
+    def _check_cursor(self) -> None:
+        if self.isVisible() and self.frameGeometry().contains(QCursor.pos()):
+            return
+        self._mouse_out()
+
+    def _mouse_out(self) -> None:
+        self._cursor_timer.stop()
+        self._enter_timer.stop()
+        self._leave_timer.stop()
+        self._pending_skin = None
+        self.preview.hide_soft()
+        for i in range(self.grid.count()):
+            t = self.grid.itemAt(i).widget()
+            if isinstance(t, Tile) and (t.glow > 0 or t.zoom > 1):
+                animate(t, b"zoom", 1.0, 320)
+                animate(t, b"glow", 0.0, 260)
+
+    def leaveEvent(self, e):
+        self._mouse_out()
+
+    def _tile_hovered(self, tile: Tile) -> None:
+        self._cursor_timer.start()
+        self._leave_timer.stop()
+        self._pending_skin = tile.skin
+        if self.preview.isVisible() and not self.preview._hiding:
+            self._open_preview()
+        else:
+            self._enter_timer.start()
+
+    def _tile_left(self, tile: Tile) -> None:
+        self._enter_timer.stop()
+        self._leave_timer.start()
+
+    def _open_preview(self) -> None:
+        if self._pending_skin is not None:
+            self.preview.show_skin(self._pending_skin, self.frameGeometry())
+
+    # --- arrastrar la ventana
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is not None:
+            self._drag = None
+            self._home = self.pos()
+            self.cfg["pos"] = [self.x(), self.y()]
+            save_config(self.cfg)
+
+
+class AboutWindow(QWidget):
+    """Acerca de + aviso legal de Riot + privacidad. Se muestra en el primer arranque."""
+
+    def __init__(self):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setStyleSheet(STYLE + """
+            #aboutTitle { font-size: 24px; font-weight: 700; color: #c8aa6e; }
+            #aboutSub { font-size: 13px; font-weight: 600; color: #cdbe91; }
+            #aboutText { font-size: 12.5px; color: #f0e6d2; }
+            #aboutSmall { font-size: 12px; color: #a09b8c; }
+            QPushButton#ok { background: #1e2328; color: #cdbe91; border: 1px solid #785a28;
+                             border-radius: 6px; padding: 7px 22px; font-size: 13px; font-weight: 700; }
+            QPushButton#ok:hover { background: #2a3038; color: #f0e6d2; border-color: #c8aa6e; }
+        """)
+        self._drag: QPoint | None = None
+        panel = QFrame(objectName="panel")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(panel)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(draw_app_icon(56))
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(QLabel(APP_NAME, objectName="aboutTitle"))
+        names.addWidget(QLabel(f"Versión {APP_VERSION}  ·  Created by {AUTHOR}  ·  Gratuito",
+                               objectName="aboutSub"))
+        head.addWidget(logo)
+        head.addSpacing(8)
+        head.addLayout(names)
+        head.addStretch()
+        lay.addLayout(head)
+
+        lay.addWidget(QLabel("Muestra en la selección de campeón las skins y cromas que tienes "
+                             "del campeón que selecciones.", objectName="aboutText", wordWrap=True))
+        for text, name in ((LEGAL_EN, "aboutText"), (LEGAL_ES, "aboutSmall"),
+                           (PRIVACY_ES, "aboutSmall")):
+            lbl = QLabel(text, objectName=name, wordWrap=True)
+            lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            lay.addWidget(lbl)
+
+        ok = QPushButton("Entendido", objectName="ok", cursor=Qt.PointingHandCursor)
+        ok.clicked.connect(self.close)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(ok)
+        lay.addLayout(row)
+        self.setFixedWidth(520)
+
+    def open(self) -> None:
+        self.adjustSize()
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.move(screen.center() - self.rect().center())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+
+def draw_app_icon(size: int) -> QPixmap:
+    """Hexágono hextech con dos cartas de skin apiladas y una gema."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+    p.scale(size / 64, size / 64)
+    small = size <= 24
+
+    import math
+    hexa = QPainterPath()
+    for k in range(6):
+        a = math.radians(60 * k - 90)
+        pt = QPointF(32 + 30.5 * math.cos(a), 32 + 30.5 * math.sin(a))
+        hexa.moveTo(pt) if k == 0 else hexa.lineTo(pt)
+    hexa.closeSubpath()
+    bg = QLinearGradient(0, 0, 0, 64)
+    bg.setColorAt(0, QColor("#1f3347"))
+    bg.setColorAt(1, QColor("#070b10"))
+    p.setPen(QPen(GOLD, 4.5 if small else 3.5))
+    p.setBrush(bg)
+    p.drawPath(hexa)
+
+    def card(cx, cy, angle, fill, edge):
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(angle)
+        p.setPen(QPen(edge, 2))
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(-10, -14, 20, 28), 3, 3)
+        p.restore()
+
+    card(25, 33, -16, QColor("#2b5a6e"), QColor("#0ac8b9"))       # carta de detrás
+    front = QLinearGradient(30, 18, 44, 48)
+    front.setColorAt(0, QColor("#f7e3a1"))
+    front.setColorAt(1, QColor("#b8893c"))
+    card(37, 32, 9, front, QColor("#463714"))                     # carta delantera
+
+    p.save()                                                      # retrato del campeón
+    p.translate(37, 32)
+    p.rotate(9)
+    card_clip = QPainterPath()
+    card_clip.addRoundedRect(QRectF(-9, -13, 18, 26), 2.5, 2.5)
+    p.setClipPath(card_clip)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#13283a"))
+    p.drawEllipse(QPointF(0, -3.5), 5, 5.5)                       # cabeza
+    p.drawEllipse(QRectF(-10, 4, 20, 18))                         # hombros
+    p.restore()
+    if not small:                                                 # destello
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        star = QPainterPath()
+        cx, cy, r = 48, 17, 5
+        star.moveTo(cx, cy - r)
+        star.quadTo(cx, cy, cx + r, cy)
+        star.quadTo(cx, cy, cx, cy + r)
+        star.quadTo(cx, cy, cx - r, cy)
+        star.quadTo(cx, cy, cx, cy - r)
+        p.drawPath(star)
+    p.end()
+    return pm
+
+
+def app_icon() -> QIcon:
+    icon = QIcon()
+    for s in (16, 20, 24, 32, 40, 48, 64, 128, 256):
+        icon.addPixmap(draw_app_icon(s))
+    return icon
+
+
+def demo_skins() -> list:
+    names = ["Arcana", "Elderwood", "K/DA", "Spirit Blossom", "Star Guardian", "Coven",
+             "Academy", "Popstar", "Dynasty", "Midnight"]
+    colors = ["#7b3fbf", "#2e7d32", "#c2185b", "#f48fb1", "#1976d2", "#4a148c",
+              "#8d6e63", "#ff7043", "#ffb300", "#283593"]
+    out = []
+    for i, (n, c) in enumerate(zip(names, colors)):
+        img = QImage(TILE, TILE, QImage.Format_RGB32)
+        img.fill(QColor(c))
+        ba = QByteArray()
+        buf = QBuffer(ba)
+        buf.open(QIODevice.WriteOnly)
+        img.save(buf, "PNG")
+        out.append({"name": f"{n} Ahri", "owned": i % 3 != 2, "chromas_owned": 0,
+                    "chromas_total": 0, "image": bytes(ba), "splash": None, "model": None,
+                    "chromas": []})
+    return out
+
+
+def main() -> None:
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    icon = app_icon()
+    app.setWindowIcon(icon)
+    cfg = load_config()
+    loader = ImageLoader()
+    overlay = Overlay(cfg, loader)
+    about = AboutWindow()
+    overlay.legal_link.linkActivated.connect(lambda _: about.open())
+
+    tray = QSystemTrayIcon(icon)
+    tray.setToolTip(f"{APP_NAME} — Created by {AUTHOR}")
+    menu = QMenu()
+    act_show = QAction("Mostrar ventana")
+    act_show.triggered.connect(overlay.appear)
+    act_about = QAction("Acerca de / aviso legal")
+    act_about.triggered.connect(about.open)
+    act_quit = QAction("Salir")
+    act_quit.triggered.connect(app.quit)
+    menu.addAction(act_show)
+    menu.addAction(act_about)
+    menu.addSeparator()
+    menu.addAction(act_quit)
+    tray.setContextMenu(menu)
+    tray.show()
+
+    if not cfg.get("legal_seen"):          # primer arranque: aviso legal y privacidad
+        cfg["legal_seen"] = True
+        save_config(cfg)
+        about.open()
+
+    if "--demo" in sys.argv:
+        overlay.show_champion(0, "Ahri (demo)", demo_skins())
+    else:
+        bridge = Bridge()
+        bridge.status.connect(lambda t: tray.setToolTip(f"{APP_NAME}\n{t}"))
+        bridge.waiting.connect(lambda: overlay.show_hint(
+            "Haz clic en un campeón (sin bloquearlo) para ver tus skins."))
+        bridge.champion.connect(overlay.show_champion)
+        bridge.hidden.connect(overlay.disappear)
+        LcuWorker(bridge, loader).start()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

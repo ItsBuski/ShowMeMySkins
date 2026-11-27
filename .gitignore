@@ -1,0 +1,12 @@
+# Entorno y compilación
+.venv/
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+
+# Local / personal
+config.json
+*.lnk
+registro/
