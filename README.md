@@ -69,6 +69,7 @@ Windows 11 may hide new tray icons behind the `^` arrow; you can drag the icon o
 | `GET /lol-gameflow/v1/gameflow-phase` + WebSocket event | Hide the overlay when leaving champion select |
 | `GET /lol-champions/v1/inventories/{summonerId}/champions/{championId}` | Skins and chromas with ownership |
 | `GET /lol-game-data/assets/...` | Skin and chroma images served by the client |
+| `GET /riotclient/region-locale` | Client language, to show the app in the same language |
 
 </details>
 
