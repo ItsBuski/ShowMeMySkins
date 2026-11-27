@@ -11,12 +11,18 @@ Uso:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import re
+import shutil
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 import psutil
@@ -25,14 +31,15 @@ import urllib3
 import websocket
 from PySide6.QtCore import (
     Property, QBuffer, QByteArray, QEasingCurve, QIODevice, QLocale, QObject, QPoint, QPointF,
-    QPropertyAnimation, QRect, QRectF, QSequentialAnimationGroup, Qt, QTimer, Signal,
+    QPropertyAnimation, QRect, QRectF, QSequentialAnimationGroup, Qt, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+    QAction, QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
+    QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QProgressBar,
+    QPushButton,
     QScrollArea, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
@@ -44,7 +51,7 @@ urllib3.disable_warnings()  # el cliente usa un certificado autofirmado
 EVENT = "OnJsonApiEvent_lol-champ-select_v1_session"
 PHASE_EVENT = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase"
 APP_NAME = "ShowMeMySkins"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 AUTHOR = "ItsBuski"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG = DATA_DIR / "config.json"
@@ -58,6 +65,143 @@ DEFAULT_LOCKFILES = [Path(r"C:\Riot Games\League of Legends\lockfile")]
 
 
 # ----------------------------------------------------------------------------- config
+# ----------------------------------------------------------------------------- actualizaciones
+GITHUB_REPO = "ItsBuski/ShowMeMySkins"
+RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+HTTP_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": f"{APP_NAME}/{APP_VERSION}"}
+UPDATE_DIR = Path(tempfile.gettempdir()) / f"{APP_NAME}_update"   # solo se usa/borra esta carpeta
+
+
+def parse_version(text: str) -> tuple[int, int, int]:
+    nums = [int(n) for n in re.findall(r"\d+", text)[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))  # type: ignore[return-value]
+
+
+def current_version() -> str:
+    # SMMS_PRETEND_VERSION solo sirve para probar el actualizador fingiendo una versión antigua.
+    return os.environ.get("SMMS_PRETEND_VERSION") or APP_VERSION
+
+
+def safe_extract(zip_path: Path, dest: Path) -> None:
+    """Descomprime aceptando rutas con / o con \\ y sin dejar salir nada de dest."""
+    dest = dest.resolve()
+    with zipfile.ZipFile(zip_path) as z:
+        for info in z.infolist():
+            name = info.filename.replace("\\", "/")
+            target = (dest / name).resolve()
+            if target != dest and dest not in target.parents:
+                raise OSError(f"ruta no válida en el zip: {name}")
+            if name.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+class UpdateChecker(QObject):
+    """Mira en GitHub si hay versión nueva y la descarga verificando su SHA-256."""
+    found = Signal(dict)        # info de la versión nueva
+    up_to_date = Signal(str)    # solo en comprobaciones manuales
+    check_failed = Signal()     # solo en comprobaciones manuales
+    progress = Signal(int)      # 0-100
+    downloaded = Signal(str)    # carpeta con la versión nueva ya descomprimida
+    download_failed = Signal()
+
+    def check(self, manual: bool = False) -> None:
+        threading.Thread(target=self._check, args=(manual,), daemon=True).start()
+
+    def _check(self, manual: bool) -> None:
+        try:
+            r = requests.get(RELEASES_API, headers=HTTP_HEADERS, timeout=10)
+            r.raise_for_status()
+            data = r.json()
+            tag = data["tag_name"]
+            asset = next(a for a in data.get("assets", []) if a["name"].endswith("-win64.zip"))
+            if parse_version(tag) > parse_version(current_version()):
+                self.found.emit({
+                    "version": tag.lstrip("vV"),
+                    "url": asset["browser_download_url"],
+                    "size": int(asset.get("size") or 0),
+                    "digest": asset.get("digest") or "",
+                    "page": data.get("html_url") or f"https://github.com/{GITHUB_REPO}/releases",
+                    "manual": manual,
+                })
+            elif manual:
+                self.up_to_date.emit(current_version())
+        except Exception:
+            if manual:
+                self.check_failed.emit()
+
+    def download(self, info: dict) -> None:
+        threading.Thread(target=self._download, args=(info,), daemon=True).start()
+
+    def _download(self, info: dict) -> None:
+        try:
+            base = UPDATE_DIR
+            shutil.rmtree(base, ignore_errors=True)
+            base.mkdir(parents=True)
+            zip_path, sha, done = base / "update.zip", hashlib.sha256(), 0
+            with requests.get(info["url"], headers={"User-Agent": HTTP_HEADERS["User-Agent"]},
+                              stream=True, timeout=30) as r:
+                r.raise_for_status()
+                with open(zip_path, "wb") as f:
+                    for chunk in r.iter_content(256 * 1024):
+                        f.write(chunk)
+                        sha.update(chunk)
+                        done += len(chunk)
+                        if info["size"]:
+                            self.progress.emit(min(100, done * 100 // info["size"]))
+            if info["size"] and done != info["size"]:
+                raise OSError("descarga incompleta")
+            digest = info["digest"]
+            if digest.startswith("sha256:") and sha.hexdigest() != digest.split(":", 1)[1].lower():
+                raise OSError("la huella SHA-256 no coincide")
+            safe_extract(zip_path, base / "new")
+            exe = next((base / "new").rglob(f"{APP_NAME}.exe"))
+            if not (exe.parent / "_internal").is_dir():
+                raise OSError("paquete incompleto")
+            self.downloaded.emit(str(exe.parent))
+        except Exception:
+            self.download_failed.emit()
+
+
+def launch_installer(new_dir: str) -> bool:
+    """Deja preparado un script que espera a que se cierre la app, copia la versión nueva
+    encima de la actual y la vuelve a abrir. Solo en el .exe compilado."""
+    if not getattr(sys, "frozen", False):
+        return False
+    app_dir = Path(sys.executable).parent
+    try:                                    # ¿se puede escribir en la carpeta del programa?
+        probe = app_dir / ".smms_write_test"
+        probe.write_text("x")
+        probe.unlink()
+    except OSError:
+        return False
+    pid, exe = os.getpid(), app_dir / f"{APP_NAME}.exe"
+    bat = Path(tempfile.gettempdir()) / f"{APP_NAME}_update.bat"
+    bat.write_text(
+        "@echo off\r\n"
+        "chcp 65001 >nul\r\n"
+        ":wait\r\n"
+        f'tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && '
+        "(ping -n 2 127.0.0.1 >nul & goto wait)\r\n"
+        # /E copia y sobrescribe sin borrar nada de la carpeta del usuario
+        f'robocopy "{new_dir}" "{app_dir}" /E /R:10 /W:1 /NFL /NDL /NJH /NJS /NP >nul\r\n'
+        "if errorlevel 8 goto fail\r\n"
+        f'start "" "{exe}" --updated\r\n'
+        "goto end\r\n"
+        ":fail\r\n"
+        f'start "" "{exe}" --update-failed\r\n'
+        ":end\r\n"
+        f'rmdir /s /q "{UPDATE_DIR}" 2>nul\r\n'
+        '(goto) 2>nul & del "%~f0"\r\n',
+        encoding="utf-8")
+    subprocess.Popen(["cmd.exe", "/c", str(bat)], creationflags=subprocess.CREATE_NO_WINDOW,
+                     close_fds=True)
+    return True
+
+
 # ----------------------------------------------------------------------------- inicio con Windows
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -1136,6 +1280,160 @@ class AboutWindow(QWidget):
         self._drag = None
 
 
+class UpdateWindow(QWidget):
+    """Pregunta si actualizar, descarga con progreso y lanza el instalador."""
+    skipped = Signal(str)
+
+    def __init__(self, checker: UpdateChecker):
+        super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.checker = checker
+        self.info: dict | None = None
+        self._drag: QPoint | None = None
+        self.setStyleSheet(STYLE + """
+            #aboutTitle { font-size: 20px; font-weight: 700; color: #c8aa6e; }
+            #aboutText { font-size: 13px; color: #f0e6d2; }
+            #aboutSmall { font-size: 12px; color: #a09b8c; }
+            QPushButton { background: #1e2328; color: #cdbe91; border: 1px solid #785a28;
+                          border-radius: 6px; padding: 7px 16px; font-size: 13px; font-weight: 700; }
+            QPushButton:hover { background: #2a3038; color: #f0e6d2; border-color: #c8aa6e; }
+            QPushButton#primary { background: #c8aa6e; color: #0a0e14; border-color: #c8aa6e; }
+            QPushButton#primary:hover { background: #e0c48a; }
+            QPushButton:disabled { color: #5b5a56; border-color: #3c3c41; background: #15191e; }
+            QPushButton#link { background: transparent; border: none; color: #0ac8b9;
+                               padding: 0; font-weight: 600; text-align: left; }
+            QProgressBar { background: #1e2328; border: 1px solid #463714; border-radius: 4px;
+                           height: 8px; }
+            QProgressBar::chunk { background: #c8aa6e; border-radius: 3px; }
+        """)
+        panel = QFrame(objectName="panel")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(panel)
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(22, 18, 22, 18)
+        lay.setSpacing(10)
+
+        head = QHBoxLayout()
+        logo = QLabel()
+        logo.setPixmap(draw_app_icon(48))
+        self.title = QLabel(objectName="aboutTitle")
+        head.addWidget(logo)
+        head.addSpacing(8)
+        head.addWidget(self.title)
+        head.addStretch()
+        lay.addLayout(head)
+
+        self.text = QLabel(objectName="aboutText", wordWrap=True)
+        lay.addWidget(self.text)
+        self.notes = QPushButton(objectName="link", cursor=Qt.PointingHandCursor)
+        self.notes.clicked.connect(self._open_page)
+        lay.addWidget(self.notes, 0, Qt.AlignLeft)
+        self.bar = QProgressBar(textVisible=False, maximum=100)
+        self.bar.hide()
+        lay.addWidget(self.bar)
+        self.status = QLabel(objectName="aboutSmall", wordWrap=True)
+        self.status.hide()
+        lay.addWidget(self.status)
+
+        row = QHBoxLayout()
+        self.skip = QPushButton(cursor=Qt.PointingHandCursor)
+        self.later = QPushButton(cursor=Qt.PointingHandCursor)
+        self.now = QPushButton(objectName="primary", cursor=Qt.PointingHandCursor)
+        row.addWidget(self.skip)
+        row.addStretch()
+        row.addWidget(self.later)
+        row.addWidget(self.now)
+        lay.addLayout(row)
+        self.setFixedWidth(480)
+
+        self.skip.clicked.connect(self._skip)
+        self.later.clicked.connect(self.close)
+        self.now.clicked.connect(self._update_now)
+        checker.progress.connect(self.bar.setValue)
+        checker.downloaded.connect(self._install)
+        checker.download_failed.connect(self._failed)
+
+    def retranslate(self) -> None:
+        self.title.setText(t("upd_title"))
+        if self.info:
+            self.text.setText(t("upd_text", new=self.info["version"], cur=current_version()))
+        self.notes.setText(t("upd_notes") + "  ↗")
+        self.skip.setText(t("upd_skip"))
+        self.later.setText(t("upd_later"))
+        self.now.setText(t("upd_now"))
+
+    def offer(self, info: dict) -> None:
+        self.info = info
+        self.bar.hide()
+        self.status.hide()
+        for b in (self.skip, self.later, self.now):
+            b.setEnabled(True)
+            b.show()
+        self.retranslate()
+        self.adjustSize()
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.move(screen.center() - self.rect().center())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _open_page(self) -> None:
+        if self.info:
+            QDesktopServices.openUrl(QUrl(self.info["page"]))
+
+    def _skip(self) -> None:
+        if self.info:
+            self.skipped.emit(self.info["version"])
+        self.close()
+
+    def _update_now(self) -> None:
+        if not self.info:
+            return
+        if not getattr(sys, "frozen", False):       # ejecutándolo desde el código: solo enlace
+            self._open_page()
+            self.close()
+            return
+        for b in (self.skip, self.later, self.now):
+            b.setEnabled(False)
+        self.bar.setValue(0)
+        self.bar.show()
+        self.status.setText(t("upd_downloading"))
+        self.status.show()
+        self.adjustSize()
+        self.checker.download(self.info)
+
+    def _install(self, new_dir: str) -> None:
+        self.bar.setValue(100)
+        self.status.setText(t("upd_installing"))
+        if launch_installer(new_dir):
+            QTimer.singleShot(700, QApplication.instance().quit)
+        else:
+            self._failed()
+
+    def _failed(self) -> None:
+        self.bar.hide()
+        self.status.setText(t("upd_failed"))
+        self.status.show()
+        self.skip.hide()
+        self.now.hide()
+        self.later.setEnabled(True)
+        self.later.setText(t("ok"))
+        self.notes.setText(t("upd_manual") + "  ↗")
+        self.adjustSize()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is not None:
+            self.move(e.globalPosition().toPoint() - self._drag)
+
+    def mouseReleaseEvent(self, e):
+        self._drag = None
+
+
 def draw_app_icon(size: int) -> QPixmap:
     """Hexágono hextech con dos cartas de skin apiladas y una gema."""
     pm = QPixmap(size, size)
@@ -1267,6 +1565,10 @@ def main() -> None:
     act_about.triggered.connect(about.open)
     act_quit = QAction()
     act_quit.triggered.connect(app.quit)
+    checker = UpdateChecker()
+    updater = UpdateWindow(checker)
+    act_check = QAction()
+    act_check.triggered.connect(lambda: checker.check(manual=True))
     act_autostart = QAction()
     act_autostart.setCheckable(True)
     last_status = ["st_waiting"]
@@ -1292,6 +1594,8 @@ def main() -> None:
         tray.setToolTip(f"{APP_NAME}\n{t(last_status[0])}")
         overlay.retranslate()
         about.retranslate()
+        act_check.setText(t("tray_check"))
+        updater.retranslate()
 
     def on_status(key: str) -> None:
         last_status[0] = key
@@ -1310,6 +1614,7 @@ def main() -> None:
     menu.addAction(act_show)
     menu.addAction(act_about)
     menu.addAction(act_autostart)
+    menu.addAction(act_check)
     menu.addSeparator()
     menu.addAction(act_quit)
     tray.setContextMenu(menu)
@@ -1325,8 +1630,52 @@ def main() -> None:
 
     # Aviso al abrirlo a mano: si no estás en selección de campeón, no se ve nada más.
     # (No al iniciarse con Windows, para no sacar una notificación en cada arranque.)
-    if "--autostart" not in sys.argv:
+    if "--updated" in sys.argv:
+        QTimer.singleShot(600, lambda: tray.showMessage(
+            APP_NAME, t("updated", ver=APP_VERSION), icon, 6000))
+    elif "--update-failed" in sys.argv:
+        QTimer.singleShot(600, lambda: tray.showMessage(
+            APP_NAME, t("upd_failed"), QSystemTrayIcon.Warning, 8000))
+    elif "--autostart" not in sys.argv:
         QTimer.singleShot(600, lambda: tray.showMessage(APP_NAME, t("started"), icon, 6000))
+
+    # --- actualizaciones: al arrancar pregunta con una ventana; luego cada 6 h solo avisa
+    pending_update: list[dict] = []
+    startup_check = [True]
+
+    def on_update_found(info: dict) -> None:
+        manual = info.get("manual")
+        if not manual and cfg.get("skip_version") == info["version"]:
+            return
+        if updater.isVisible():
+            return
+        pending_update[:] = [info]
+        if manual or startup_check[0]:
+            updater.offer(info)
+        else:   # comprobación periódica: solo notificación (puede estar jugando)
+            tray.showMessage(APP_NAME, t("upd_text", new=info["version"], cur=current_version()),
+                             icon, 8000)
+        startup_check[0] = False
+
+    def on_skip(version: str) -> None:
+        cfg["skip_version"] = version
+        save_config(cfg)
+
+    def periodic_check() -> None:
+        startup_check[0] = False
+        checker.check()
+
+    checker.found.connect(on_update_found)
+    checker.up_to_date.connect(lambda v: tray.showMessage(APP_NAME, t("upd_latest", ver=v), icon, 5000))
+    checker.check_failed.connect(lambda: tray.showMessage(
+        APP_NAME, t("upd_check_failed"), QSystemTrayIcon.Warning, 5000))
+    updater.skipped.connect(on_skip)
+    tray.messageClicked.connect(lambda: pending_update and updater.offer(pending_update[0]))
+    if "--demo" not in sys.argv:
+        QTimer.singleShot(8000, checker.check)
+        update_timer = QTimer(app, interval=6 * 3600 * 1000)
+        update_timer.timeout.connect(periodic_check)
+        update_timer.start()
 
     if not cfg.get("legal_seen"):          # primer arranque: aviso legal, privacidad y autoinicio
         cfg["legal_seen"] = True

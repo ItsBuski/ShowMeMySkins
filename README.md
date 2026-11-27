@@ -48,9 +48,15 @@
 2. Run `ShowMeMySkins.exe`, before or after opening the game client.
 3. Go into champion select and click a champion.
 
-The app lives in the system tray, next to the clock, with *Show*, *About*, *Start with Windows*
-and *Exit* options. Windows 11 may hide new tray icons behind the `^` arrow; you can drag the
-icon onto the taskbar.
+The app lives in the system tray, next to the clock, with *Show*, *About*, *Start with Windows*,
+*Check for updates* and *Exit* options. Windows 11 may hide new tray icons behind the `^` arrow;
+you can drag the icon onto the taskbar.
+
+**Automatic updates:** when it starts, ShowMeMySkins checks this repository for a newer release
+and asks you: *Update now*, *Later* or *Skip this version*. If you accept, it downloads the
+release zip, verifies its SHA-256 checksum against the one GitHub publishes, replaces its own
+files and restarts by itself. While running it checks again every 6 hours, but then only shows
+a notification, so it never pops up in the middle of a game.
 
 **Start with Windows (recommended):** on first launch you can tick *Start ShowMeMySkins with
 Windows*. It then waits quietly in the tray, using almost no resources, and pops up by itself
@@ -65,8 +71,10 @@ open the app once so it updates the path.
 
 - **Everything runs on your PC.** ShowMeMySkins only reads data from the game client running
   on your computer, through the client's local API (`127.0.0.1`).
-- It **does not collect, store, or send any data** anywhere. The only file it writes is its
-  window position, in `%APPDATA%\ShowMeMySkins\config.json`.
+- It **does not collect, store, or send any personal data**. The only internet connection it
+  makes is to GitHub's public API (`api.github.com/repos/ItsBuski/ShowMeMySkins/releases/latest`)
+  to check for updates, plus downloading the release zip if you accept an update. The only file
+  it writes is its settings, in `%APPDATA%\ShowMeMySkins\config.json`.
 - It **does not modify or inject into** the client or the game, and does not read game memory.
   It is a separate window.
 - It only shows your own cosmetics, which you can already see in the client. It gives no
@@ -104,8 +112,8 @@ To build the distributable `.exe` and zip:
 .\build.bat
 ```
 
-The output is `dist\ShowMeMySkins-1.2.1-win64.zip`. When releasing a new version, update
-`APP_VERSION` in `overlay.py`, `version_info.txt`, and the zip name in `build.bat`.
+The output is `dist\ShowMeMySkins-1.3.0-win64.zip`. When releasing a new version, update
+`APP_VERSION` in `overlay.py` and the numbers in `version_info.txt`; `build.bat` reads the version from `overlay.py`.
 
 ## Follow ItsBuski
 

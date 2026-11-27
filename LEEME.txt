@@ -1,4 +1,4 @@
-ShowMeMySkins 1.2.1 - Created by ItsBuski
+ShowMeMySkins 1.3.0 - Created by ItsBuski
 =========================================
 
 Muestra, en la selección de campeón, las skins y cromas que tienes del campeón
@@ -15,11 +15,15 @@ USO
   Si mueves la carpeta, ábrela una vez para que actualice la ruta.
 - Se pone en el idioma que tengas configurado en el cliente del juego (20 idiomas;
   si el tuyo no está, en inglés).
+- Actualizaciones automáticas: al arrancar mira en GitHub si hay una versión nueva y te
+  pregunta si quieres actualizar. Si aceptas, la descarga, comprueba su huella SHA-256,
+  se instala y se vuelve a abrir sola. También en la bandeja: "Buscar actualizaciones".
 
 PRIVACIDAD
 Todo funciona en tu ordenador. ShowMeMySkins solo lee datos del cliente del juego abierto
-en tu PC; no recoge, guarda ni envía ningún dato a ningún servidor. Solo guarda la
-posición de la ventana en %APPDATA%\ShowMeMySkins\config.json.
+en tu PC. La única conexión a internet es a GitHub, para buscar y descargar
+actualizaciones. No recoge, guarda ni envía ningún dato personal. Solo guarda sus
+ajustes en %APPDATA%\ShowMeMySkins\config.json.
 
 No modifica ni inyecta nada en el cliente ni en el juego.
 
