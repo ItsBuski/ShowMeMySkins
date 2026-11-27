@@ -13,6 +13,12 @@
   <a href="https://github.com/ItsBuski/ShowMeMySkins/releases/latest"><b>⬇ Download the latest version</b></a>
 </p>
 
+<p align="center">
+  <a href="https://www.youtube.com/@itsbuski"><img src="https://img.shields.io/badge/YouTube-@itsbuski-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube @itsbuski"></a>
+  &nbsp;
+  <a href="https://www.tiktok.com/@itsbuski"><img src="https://img.shields.io/badge/TikTok-@itsbuski-000000?style=for-the-badge&logo=tiktok&logoColor=white" alt="TikTok @itsbuski"></a>
+</p>
+
 ---
 
 <p align="center">
@@ -100,6 +106,13 @@ To build the distributable `.exe` and zip:
 
 The output is `dist\ShowMeMySkins-1.2.0-win64.zip`. When releasing a new version, update
 `APP_VERSION` in `overlay.py`, `version_info.txt`, and the zip name in `build.bat`.
+
+## Follow ItsBuski
+
+Videos about games, music, game development and opinions:
+
+- **YouTube:** [youtube.com/@itsbuski](https://www.youtube.com/@itsbuski)
+- **TikTok:** [tiktok.com/@itsbuski](https://www.tiktok.com/@itsbuski)
 
 ## License
 
